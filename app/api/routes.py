@@ -35,7 +35,19 @@ def create_router() -> APIRouter:
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @router.post("/decide")
+    @router.post(
+        "/decide",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"type": "object"},
+                    }
+                },
+            }
+        },
+    )
     async def decide(request: Request) -> JSONResponse:
         try:
             raw_bytes = await request.body()

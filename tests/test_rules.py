@@ -162,3 +162,40 @@ def test_ruleset_ordering_disabled_stop_and_combination() -> None:
     assert res.decision == "DECLINE"
     assert res.reason_codes == ["ACCOUNT_TAKEOVER", "CARD_TESTING"]
     assert res.should_freeze is True
+
+
+def test_english_parser_edge_cases() -> None:
+    r_or_feat = parse_rule_text(
+        "If the memo of the latest earlier transfer or MFS cash-out is missing or null, "
+        "and the sum of event.amount over the earlier transfers or logins of the same customer "
+        "in the 60 minutes before this event is 50000 or more, "
+        "and the number of earlier transfers or MFS cash-outs of the same device whose amount is at least 10000 "
+        "in the 60 minutes before this event is 2 or more, "
+        "then hold it for the analysts as mule activity, and keep checking the rest."
+    )
+    assert r_or_feat.when == AllCondition((
+        FactCondition("f.last_out_memo", "is_missing", None),
+        FactCondition("f.cust_amt_60m", "gte", 50000),
+        FactCondition("f.dev_big_60m", "gte", 2),
+    ))
+
+    r_neg = parse_rule_text(
+        "Decline it as an account takeover when all of these: "
+        "the transaction geo is not the customer's home geo, "
+        "the payee is not new, "
+        "the customer first paid this payee 7 days ago or less, "
+        "the amount is 200 percent or more of the customer's average monthly outgoing, "
+        "the event type is one of these: TRANSFER, MFS_CASHOUT, "
+        "the customer last logged in successfully 10 minutes ago or less, "
+        "and the transaction hour is less than 5. "
+        "Once that matches, don't check any further rules."
+    )
+    assert r_neg.when == AllCondition((
+        FactCondition("txn.geo_is_home", "eq", False),
+        FactCondition("counterparty.is_new", "eq", False),
+        FactCondition("counterparty.first_seen_days", "lte", 7),
+        FactCondition("txn.amount_pct_of_monthly_avg", "gte", 200),
+        FactCondition("event.type", "in", ["TRANSFER", "MFS_CASHOUT"]),
+        FactCondition("f.mins_since_login", "lte", 10),
+        FactCondition("txn.hour", "lt", 5),
+    ))

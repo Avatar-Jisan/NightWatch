@@ -448,9 +448,9 @@ def _mask_value_lists_and_boundaries(cond_text: str, ctx: _MaskContext) -> str:
         flags=re.IGNORECASE,
     )
 
-    # 1. Protect `or` inside numeric boundaries and `missing or null`
+    # 1. Protect `or` inside numeric boundaries, `missing or null`, and feature event-type lists
     s = re.sub(
-        r"(\b-?\d+\s+(?:Taka\s+|minutes\s+(?:ago\s+)?|mins\s+(?:ago\s+)?|times\s+|days\s+|percent\s+|%\s+|outgoing\s+payments?\s+)?)\bor\b(\s+(?:more|less)\b)",
+        r"(\b-?\d+\s+(?:Taka\s+|minutes\s+(?:ago\s+)?|mins\s+(?:ago\s+)?|times\s+|days\s+(?:ago\s+)?|percent\s+|%\s+|outgoing\s+payments?\s+)?)\bor\b(\s+(?:more|less)\b)",
         lambda m: f"{m.group(1)}\x00OR\x00{m.group(2)}",
         s,
         flags=re.IGNORECASE,
@@ -458,6 +458,24 @@ def _mask_value_lists_and_boundaries(cond_text: str, ctx: _MaskContext) -> str:
     s = re.sub(r"\bmissing\s+or\s+null\b", "missing \x00OR\x00 null", s, flags=re.IGNORECASE)
     s = re.sub(r"\bnull\s+or\s+missing\b", "null \x00OR\x00 missing", s, flags=re.IGNORECASE)
     s = re.sub(r"\bon\s+top\s+of\s+(?:both|all)\s+of\s+those\s+", "", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"\b(transfers?)\s+or\s+(logins?|mfs\s+cash-?outs?)\b",
+        lambda m: f"{m.group(1)} \x00OR\x00 {m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(logins?)\s+or\s+(transfers?)\b",
+        lambda m: f"{m.group(1)} \x00OR\x00 {m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"\b(card\s+payments?,?)\s+or\s+(bill\s+payments?)\b",
+        lambda m: f"{m.group(1)} \x00OR\x00 {m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
 
     # 2. Mask empty lists explicitly described per §1.7
     s = re.sub(
@@ -469,7 +487,7 @@ def _mask_value_lists_and_boundaries(cond_text: str, ctx: _MaskContext) -> str:
 
     # 3. Mask non-empty value lists after `is one of`, `is none of`, `contains any of ...`
     list_intro_re = re.compile(
-        r"\b(is\s+one\s+of(?:\s+these)?|is\s+none\s+of(?:\s+these)?|contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?)\s*:?\s+",
+        r"\b(is\s+one\s+of(?:\s+these)?|is\s+none\s+of(?:\s+these)?|contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?)(?:\s*:\s*|\s+)",
         flags=re.IGNORECASE,
     )
     result_parts: list[str] = []
@@ -498,14 +516,15 @@ def _consume_list_items(rest: str, ctx: _MaskContext) -> tuple[list[Any], int]:
     """Consume comma/and/or-separated literal items from the start of `rest`."""
     item_pat = re.compile(
         r"^(?:"
-        r"the\s+number\s+-?\d+"
+        r"the\s+number\s+-?\d+\b"
         r"|the\s+string\s+\x00STR_\d+\x00"
         r"|\x00STR_\d+\x00"
-        r"|-?\d+"
-        r"|true|false|null"
-        r"|NPSB|BEFTN|RTGS|INTERNAL|ONLINE|POS|FRAUD|LEGIT"
-        r"|STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL"
-        r"|18-25|26-35|36-45|46-59|60\+"
+        r"|-?\d+\b"
+        r"|(?:true|false|null)\b"
+        r"|(?:NPSB|BEFTN|RTGS|INTERNAL|ONLINE|POS|FRAUD|LEGIT)\b"
+        r"|(?:STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL)\b"
+        r"|(?:LOGIN|DEVICE_CHANGE|SIM_SWAP|PASSWORD_RESET|BENEFICIARY_ADD|TRANSFER|MFS_CASHOUT|CARD_TXN|BILL_PAY|SALARY_CREDIT|REMITTANCE_IN|ANALYST_VERDICT)\b"
+        r"|18-25\b|26-35\b|36-45\b|46-59\b|60\+"
         r")",
         flags=re.IGNORECASE,
     )
@@ -719,14 +738,17 @@ def _extract_op_and_value(clause: str, ctx: _MaskContext) -> tuple[str, Any, str
         return "in", vals, c[: m.start()].strip()
 
     # 5. Special case: `age_band` `"aged 60 or more"` / `"aged 18 to 25"` (must precede gte!)
-    if re.search(r"\baged?\s+60\s+or\s+more\b", c, re.IGNORECASE) and not re.search(r"\bminutes?\b|\bTaka\b", c, re.IGNORECASE):
+    if (
+        re.search(r"\baged?\s+60\s+or\s+more\b", c, re.IGNORECASE)
+        and not re.search(r"\bminutes?\b|\bTaka\b|\bis\s+not\b", c, re.IGNORECASE)
+    ):
         return "eq", "60+", "event.customer.age_band"
     m_age = re.search(r"\baged?\s+(18|26|36|46)\s+(?:to|-)\s+(25|35|45|59)\b", c, re.IGNORECASE)
-    if m_age:
+    if m_age and not re.search(r"\bis\s+not\b", c, re.IGNORECASE):
         return "eq", f"{m_age.group(1)}-{m_age.group(2)}", "event.customer.age_band"
 
     # 6. Numeric boundary operators (gte, lte, gt, lt) — handles both suffix ("X or more") and prefix ("at least X")!
-    unit_opt = r"(?:\s+(?:Taka|minutes?(?:\s+ago)?|mins?(?:\s+ago)?|times?|days?|percent|%|outgoing\s+payments?))?"
+    unit_opt = r"(?:\s+(?:Taka|minutes?(?:\s+ago)?|mins?(?:\s+ago)?|times?|days?(?:\s+ago)?|percent|%|outgoing\s+payments?))?"
     # Suffix forms: `50000 Taka or more`, `60 minutes ago or less`
     for pat, op_name in (
         (rf"(-?\d+){unit_opt}\s+or\s+more\b", "gte"),
@@ -737,7 +759,7 @@ def _extract_op_and_value(clause: str, ctx: _MaskContext) -> tuple[str, Any, str
             chosen = None
             for cand in reversed(matches):
                 before = c[: cand.start()].lower()
-                if re.search(r"\b(?:whose|with)\s+(?:event\.)?amount\s+(?:is\s+)?$", before):
+                if re.search(r"\b(?:whose|with)\s+(?:an?\s+)?(?:event\.)?amount\s+(?:is\s+|of\s+)?$", before):
                     continue
                 chosen = cand
                 break
@@ -759,7 +781,7 @@ def _extract_op_and_value(clause: str, ctx: _MaskContext) -> tuple[str, Any, str
             chosen = None
             for cand in reversed(matches):
                 before = c[: cand.start()].lower()
-                if re.search(r"\b(?:whose|with)\s+(?:event\.)?amount\s+(?:is\s+)?$", before):
+                if re.search(r"\b(?:whose|with)\s+(?:an?\s+)?(?:event\.)?amount\s+(?:is\s+|of\s+)?$", before):
                     continue
                 chosen = cand
                 break
@@ -769,13 +791,23 @@ def _extract_op_and_value(clause: str, ctx: _MaskContext) -> tuple[str, Any, str
 
     # 7. neq
     m = re.search(
-        r"\b(?:is\s+not\s+equal\s+to|does\s+not\s+equal|is\s+something\s+other\s+than|is\s+not)\s+(.+?)\s*$",
+        r"\b(?:is\s+not\s+equal\s+to|does\s+not\s+equal|is\s+something\s+other\s+than)\s+(.+?)\s*$",
         c,
         re.IGNORECASE,
     )
     if m:
-        val = _parse_single_literal(m.group(1), ctx)
-        return "neq", val, c[: m.start()].strip()
+        try:
+            val = _parse_single_literal(m.group(1), ctx)
+            return "neq", val, c[: m.start()].strip()
+        except CompilationError:
+            pass
+    m = re.search(r"\bis\s+not\s+(.+?)\s*$", c, re.IGNORECASE)
+    if m:
+        try:
+            val = _parse_single_literal(m.group(1), ctx)
+            return "neq", val, c[: m.start()].strip()
+        except CompilationError:
+            pass
 
     # 8. eq (explicit)
     m = re.search(
@@ -833,11 +865,11 @@ def _resolve_feature(text_full: str, low: str) -> str | None:
     is_minutes_since = bool(re.search(r"\bminutes?\s+since\b|\bminutes?\s+ago\b|\bfull\s+minutes\b", low)) and win is None
 
     if is_minutes_since:
-        if re.search(r"\bfailed\b|\bfail", low) and re.search(r"\blog\s*in|\blogin", low):
+        if re.search(r"\bfailed\b|\bfail", low) and re.search(r"\blog\s*in|\blogin|\blogged\s*in", low):
             return "f.mins_since_fail"
-        if re.search(r"\bsuccessful\b|\bsucceeded\b", low) and re.search(r"\blog\s*in|\blogin", low):
+        if re.search(r"\bsuccessful(?:ly)?\b|\bsucceeded\b|\bworked\b", low) and re.search(r"\blog\s*in|\blogin|\blogged\s*in", low):
             return "f.mins_since_login"
-        if re.search(r"\boutgoing\s+payment|\btransfers,\s*mfs", low):
+        if re.search(r"\boutgoing\s+payments?|\btransfers?,\s*mfs\s+cash-?outs?", low):
             return "f.mins_since_out"
         if re.search(r"\bbeneficiary\b|\badded\s+this\s+payee\b", low):
             return "counterparty.mins_since_beneficiary_add"
@@ -845,12 +877,12 @@ def _resolve_feature(text_full: str, low: str) -> str | None:
     # 4. Windowed features (must have `win`)
     if win is not None:
         is_distinct = bool(re.search(r"\b(?:number\s+of\s+)?different\b|\bdistinct\b|\bunique\b", low))
-        is_sum = bool(re.search(r"\bsum\s+of\b|\btotal\s+(?:amount|outgoing)\b", low))
-        is_max = bool(re.search(r"\blargest\b|\bmax(?:imum)?\b", low))
+        is_sum = bool(re.search(r"\bsum\s+of\b|\btotal\b", low))
+        is_max = bool(re.search(r"\blargest\b|\bmax(?:imum)?\b|\bhighest\b|\bbiggest\b", low))
         is_inclusive = bool(re.search(r"\bcurrent\s+event\s+also\s+counts\b|\bincluding\s+(?:this|the\s+current)\b", low))
 
         # A. Outgoing payments (4 kinds)
-        if re.search(r"\boutgoing\s+payment|\btransfers?,\s*mfs\s+cash-?outs?,\s*card\s+payments?\s+or\s+bill\s+payments?", low):
+        if re.search(r"\boutgoing\s+payment|\btransfers?,\s*mfs\s+cash-?outs?,\s*card\s+payments?,?\s+(?:or|and)\s+bill\s+payments?", low):
             if is_sum:
                 if win == 30 and is_inclusive:
                     return "f.out_sum_30m_inc"
@@ -865,7 +897,7 @@ def _resolve_feature(text_full: str, low: str) -> str | None:
                 return f"__unknown__.out_count_{win}m"
 
         # B. Transfers to same payee (counterparty)
-        if re.search(r"\bsame\s+payee\b|\bto\s+this\s+payee\b|\bsame\s+counterparty\b", low) and is_distinct:
+        if re.search(r"\bsame\s+payee\b|\bto\s+this\s+payee\b|\bthis\s+payee\b|\bsame\s+counterparty\b|\bthis\s+counterparty\b", low) and is_distinct:
             if win == 15:
                 return "f.senders_15m"
             if win == 30:
@@ -889,7 +921,7 @@ def _resolve_feature(text_full: str, low: str) -> str | None:
         if re.search(r"\bdifferent\s+(?:values\s+of\s+(?:event\.)?device_id|devices?)\b|\bdistinct\s+devices?\b", low) and re.search(r"\blog", low):
             return "f.devices_60m" if win == 60 else f"__unknown__.devices_{win}m"
 
-        if re.search(r"\bfailed\b", low) and re.search(r"\blog\s*in|\blogin", low):
+        if re.search(r"\bfailed\b", low) and re.search(r"\blog\s*in|\blogin|\blogged\s*in", low):
             if win == 25:
                 return "f.failed_25m"
             if win in (20, 30, 45, 60):
@@ -897,7 +929,7 @@ def _resolve_feature(text_full: str, low: str) -> str | None:
             return f"__unknown__.failed_logins_{win}m"
 
         # E. Customer transfers or logins sum
-        if is_sum and re.search(r"\btransfers?\s+or\s+logins?\b", low):
+        if is_sum and re.search(r"\btransfers?\s+(?:or|and)\s+logins?\b", low):
             return "f.cust_amt_60m" if win == 60 else f"__unknown__.cust_amt_{win}m"
 
         # F. MFS cash-outs
@@ -970,10 +1002,17 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
     if re.search(r"\baccount\s+balance\b|\bavailable\s+balance\b|\bcould\s+still\s+spend\b|\bbalance\s+just\s+before\b", low):
         return "account.balance", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\bhour\b", low) and re.search(r"\bdhaka\b|\bclock\b|\bday\b|\bhappened\b", low):
+    if re.search(r"\b(?:txn\.)?hour\b", low):
         return "txn.hour", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\b(?:percent|pct|percentage)\s+of\s+(?:the\s+)?(?:customer'?s\s+)?(?:average\s+)?monthly\b|\bamount_pct_of_monthly_avg\b", low):
+    if (
+        re.search(r"\b(?:percent|pct|percentage)\s+of\s+(?:the\s+)?(?:customer'?s\s+)?(?:average\s+)?monthly\b|\bamount_pct_of_monthly_avg\b", low)
+        or (
+            re.search(r"\bamount\b", low_full)
+            and re.search(r"\b(?:percent|pct|percentage)\b|%", low_full)
+            and re.search(r"\bmonthly\b", low_full)
+        )
+    ):
         return "txn.amount_pct_of_monthly_avg", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\bconfirmed\b.*\bfraud|\bfraudster\b|\bconfirmed_fraud\b", low):
@@ -982,15 +1021,19 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
             return "counterparty.confirmed_fraud", "eq", bval
         return "counterparty.confirmed_fraud", op, val
 
-    if re.search(r"\bnever\s+paid\s+before\b|\bpayee\s+(?:is\s+)?new\b|\bnew\s+payee\b|\bfirst\s+time\s+paying\b|\bcounterparty\.is_new\b", low):
+    if re.search(r"\bnever\s+paid\s+before\b|\bpayee\s+(?:is\s+(?:not\s+)?)?new\b|\bnot\s+a\s+new\s+payee\b|\bnew\s+payee\b|\bfirst\s+time\s+paying\b|\bcounterparty\.is_new\b", low):
         if op == "eq_implicit":
-            return "counterparty.is_new", "eq", True
+            bval = not bool(re.search(r"\bnot\b", low))
+            return "counterparty.is_new", "eq", bval
         return "counterparty.is_new", op, val
 
-    if re.search(r"\bfirst_seen_days\b|\bdays\s+(?:ago|since)\b.*\bfirst\s+paid\b|\bcalendar\s+in\s+dhaka\b.*\bfirst\s+paid\b", low):
+    if (
+        re.search(r"\bfirst_seen_days\b|\bdays\s+(?:ago|since)\b.*\bfirst\s+paid\b|\bcalendar\s+in\s+dhaka\b.*\bfirst\s+paid\b", low)
+        or (op in ("gt", "gte", "lt", "lte") and re.search(r"\bfirst\s+paid\b", low))
+    ):
         return "counterparty.first_seen_days", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\bgeo_is_home\b|\bwhether\s+(?:the\s+)?geo\s+is\s+(?:the\s+)?(?:customer'?s\s+)?home\b|\b(?:the\s+)?(?:transaction\s+)?geo\s+is\s+(?:the\s+)?(?:customer'?s\s+)?home\s+geo\b|\bmatches\s+(?:the\s+)?customer'?s\s+home\b|\bat\s+(?:the\s+)?customer'?s\s+home\b|\baway\s+from\s+(?:the\s+)?(?:customer'?s\s+)?home\b", low):
+    if re.search(r"\bgeo_is_home\b|\bwhether\s+(?:the\s+)?geo\s+is\s+(?:not\s+)?(?:the\s+)?(?:customer'?s\s+)?home\b|\b(?:the\s+)?(?:transaction\s+)?geo\s+is\s+(?:not\s+)?(?:the\s+)?(?:customer'?s\s+)?home\s+geo\b|\bmatches\s+(?:the\s+)?customer'?s\s+home\b|\bat\s+(?:the\s+)?customer'?s\s+home\b|\baway\s+from\s+(?:the\s+)?(?:customer'?s\s+)?home\b", low):
         if op == "eq_implicit":
             bval = not bool(re.search(r"\baway\s+from\b|\bnot\b", low))
             return "txn.geo_is_home", "eq", bval
@@ -1017,10 +1060,10 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
             return "event.customer.age_band", "eq", ev
         return "event.customer.age_band", op, val
 
-    if re.search(r"\baccount\s+age\b|\bdays\s+since\s+(?:the\s+)?(?:customer'?s\s+)?account\s+was\s+opened\b", low):
+    if re.search(r"\baccount\s+age\b|\bdays\s+since\s+(?:the\s+)?(?:customer'?s\s+)?account\s+was\s+opened\b|\baccount\s+was\s+opened\b", low):
         return "event.customer.account_age_days", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\blast\s+active\b|\binactive\b", low):
+    if re.search(r"\blast\s+activ(?:e|ity)\b|\blast_active_days\b|\binactive\b", low):
         return "event.customer.last_active_days", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\baverage\s+monthly\s+outgoing\b|\bavg_monthly_out\b", low):
@@ -1029,7 +1072,7 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
     if re.search(r"\bhome\s+(?:geo|city|district)\b|\busual\s+city\b", low):
         return "event.customer.home_geo", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\bcustomer\s+id\b|\bcustomer\s+identifier\b", low):
+    if re.search(r"\bcustomer'?s?\s+id\b|\bcustomer\s+identifier\b", low):
         return "event.customer.id", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\bentry\s+mode\b|\bhow\s+the\s+card\s+was\s+used\b", low) or (op == "eq_implicit" and _match_enum_phrase(full_restored) in {"ONLINE", "POS"}):
@@ -1051,7 +1094,7 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
         return "event.merchant.country", ("eq" if op == "eq_implicit" else op), val
     if re.search(r"\bmerchant'?s?\s+category\b|\bwhat\s+the\s+merchant\s+sells\b", low):
         return "event.merchant.category", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\bmerchant\s+id\b|\bthe\s+merchant\b", low):
+    if re.search(r"\bmerchant'?s?\s+id\b|\bthe\s+merchant\b", low):
         return "event.merchant.id", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\bbiller\s+category\b|\bkind\s+of\s+bill\b", low):
@@ -1059,7 +1102,7 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
 
     if re.search(r"\bsource\s+country\b|\bwhere\s+the\s+remittance\s+came\s+from\b", low):
         return "event.source_country", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\bsalary\s+source\b|\bwho\s+paid\s+the\s+salary\b", low):
+    if re.search(r"\bsalary\s+source\b|\bsource\s+of\s+(?:the\s+)?salary\b|\bwho\s+paid\s+the\s+salary\b", low):
         return "event.source", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\bsuccess\b|\blogin\s+(?:succeeded|worked|failed)\b|\blog\s+in\s+(?:succeeded|worked|failed)\b", low):
@@ -1081,20 +1124,20 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
     if re.search(r"\bbeneficiary'?s?\s+name\b|\bsaved\s+payee'?s?\s+name\b", low):
         return "event.beneficiary.name", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\b(?:payee|counterparty)'?s?\s+account\b", low):
+    if re.search(r"\b(?:payee|counterparty)'?s?\s+account\b|\baccount\s+of\s+(?:the\s+)?(?:payee|counterparty)\b", low):
         return "event.counterparty.account_id", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\b(?:payee|counterparty)'?s?\s+bank\b", low):
+    if re.search(r"\b(?:payee|counterparty)'?s?\s+bank\b|\bbank\s+of\s+(?:the\s+)?(?:payee|counterparty)\b", low):
         return "event.counterparty.bank", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\b(?:payee|counterparty)'?s?\s+name\b", low):
+    if re.search(r"\b(?:payee|counterparty)'?s?\s+name\b|\bname\s+of\s+(?:the\s+)?(?:payee|counterparty)\b", low):
         return "event.counterparty.name", ("eq" if op == "eq_implicit" else op), val
     if re.search(r"\bfirst_seen\b|\bdate\s+.*\bfirst\s+paid\b", low):
         return "event.counterparty.first_seen", ("eq" if op == "eq_implicit" else op), val
 
     if re.search(r"\bagent\b", low):
         return "event.agent_id", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\bcard\s+id\b|\bthe\s+card\b", low):
+    if re.search(r"\bcard'?s?\s+id\b|\bcustomer'?s\s+card\b|\bthe\s+card\b", low):
         return "event.card_id", ("eq" if op == "eq_implicit" else op), val
-    if re.search(r"\bdevice\s+id\b|\bthe\s+device\b", low):
+    if re.search(r"\bdevice'?s?\s+id\b|\bcustomer'?s\s+device\b|\bthe\s+device\b", low):
         return "event.device_id", ("eq" if op == "eq_implicit" else op), val
     if re.search(r"\bgeo\b|\bcity\s+or\s+district\b|\bwhere\s+(?:the|this)\s+event\b|\blocation\b", low):
         return "event.geo", ("eq" if op == "eq_implicit" else op), val
