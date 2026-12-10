@@ -19,8 +19,6 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="Night Watch",
         version="1.0.0",
-        docs_url=None,
-        redoc_url=None,
     )
     application.include_router(create_router())
     return application

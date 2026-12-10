@@ -441,7 +441,13 @@ def _match_enum_phrase(phrase: str) -> str | None:
 def _mask_value_lists_and_boundaries(cond_text: str, ctx: _MaskContext) -> str:
     """Mask list literals (in/not_in/contains_any) and `or` inside numeric boundaries."""
     s = cond_text
-
+    
+    s = re.sub(
+        r"(contains\s+any\s+of(?:\s+these)?),\s*(ignoring\s+case)",
+        r"\1 \2",
+        s,
+        flags=re.IGNORECASE,
+    )
     # 1. Protect `or` inside numeric boundaries and `missing or null`
     s = re.sub(
         r"(\b-?\d+\s+(?:Taka\s+|minutes\s+(?:ago\s+)?|mins\s+(?:ago\s+)?|times\s+|days\s+|percent\s+|%\s+|outgoing\s+payments?\s+)?)\bor\b(\s+(?:more|less)\b)",
