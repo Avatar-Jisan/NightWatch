@@ -441,13 +441,13 @@ def _match_enum_phrase(phrase: str) -> str | None:
 def _mask_value_lists_and_boundaries(cond_text: str, ctx: _MaskContext) -> str:
     """Mask list literals (in/not_in/contains_any) and `or` inside numeric boundaries."""
     s = cond_text
-    
     s = re.sub(
-        r"(contains\s+any\s+of(?:\s+these)?),\s*(ignoring\s+case)",
-        r"\1 \2",
+        r"(contains\s+any\s+of(?:\s+these)?)\s*,?\s*ignoring\s+case",
+        r"\1",
         s,
         flags=re.IGNORECASE,
     )
+
     # 1. Protect `or` inside numeric boundaries and `missing or null`
     s = re.sub(
         r"(\b-?\d+\s+(?:Taka\s+|minutes\s+(?:ago\s+)?|mins\s+(?:ago\s+)?|times\s+|days\s+|percent\s+|%\s+|outgoing\s+payments?\s+)?)\bor\b(\s+(?:more|less)\b)",
@@ -563,6 +563,9 @@ def _split_top_level(text: str, connector: str) -> list[str]:
         elif tok.endswith(":") and i > 0:
             # Colon-list header like `these:` / `together:` extends to end of current group;
             # stop splitting at top-level once inside a colon-list header!
+            if i + 1 < len(tokens) and tokens[i + 1].group(0).startswith("\x00LIST_"):
+                i += 1
+                continue
             if both_depth == 0 and either_depth == 0:
                 break
         elif low == "and":
@@ -987,7 +990,7 @@ def _resolve_fact_and_implicit_val(subj: str, low_full: str, op: str, val: Any, 
     if re.search(r"\bfirst_seen_days\b|\bdays\s+(?:ago|since)\b.*\bfirst\s+paid\b|\bcalendar\s+in\s+dhaka\b.*\bfirst\s+paid\b", low):
         return "counterparty.first_seen_days", ("eq" if op == "eq_implicit" else op), val
 
-    if re.search(r"\bgeo_is_home\b|\bwhether\s+(?:the\s+)?geo\s+is\s+(?:the\s+)?(?:customer'?s\s+)?home\b|\bmatches\s+(?:the\s+)?customer'?s\s+home\b|\bat\s+(?:the\s+)?customer'?s\s+home\b|\baway\s+from\s+(?:the\s+)?(?:customer'?s\s+)?home\b", low):
+    if re.search(r"\bgeo_is_home\b|\bwhether\s+(?:the\s+)?geo\s+is\s+(?:the\s+)?(?:customer'?s\s+)?home\b|\b(?:the\s+)?(?:transaction\s+)?geo\s+is\s+(?:the\s+)?(?:customer'?s\s+)?home\s+geo\b|\bmatches\s+(?:the\s+)?customer'?s\s+home\b|\bat\s+(?:the\s+)?customer'?s\s+home\b|\baway\s+from\s+(?:the\s+)?(?:customer'?s\s+)?home\b", low):
         if op == "eq_implicit":
             bval = not bool(re.search(r"\baway\s+from\b|\bnot\b", low))
             return "txn.geo_is_home", "eq", bval
